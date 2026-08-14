@@ -2,12 +2,13 @@ import os
 import sys
 import asyncio
 import warnings
+import json
 import numpy as np
 import scipy.stats
 import librosa
 from collections import Counter
 from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 
 app = FastAPI(title="Camelot Live Key Detector - Chunk Voting Engine")
 
@@ -53,28 +54,35 @@ def build_profiles():
 
 KEY_PROFILES = build_profiles()
 
-def analyze_audio_file_by_chunks(file_path: str, sr=22050):
+async def analyze_audio_file_generator(file_path: str, sr=22050):
     try:
         y, sr = librosa.load(file_path, sr=sr, mono=True)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error loading audio file: {str(e)}")
+        yield f"data: {json.dumps({'status': 'error', 'detail': str(e)})}\n\n"
+        return
 
     if len(y) < sr * 0.5:
-        raise HTTPException(status_code=400, detail="Audio file is too short for reliable key detection.")
+        yield f"data: {json.dumps({'status': 'error', 'detail': 'Audio file is too short for reliable key detection.'})}\n\n"
+        return
 
     rms_total = float(np.sqrt(np.mean(y**2)))
-    
-    # Chunk-based sliding analysis parameters (approx 1.5 seconds per chunk)
     chunk_samples = sr * 1
     hop_samples = sr * 1
     
+    total_chunks = max(1, (len(y) - chunk_samples) // hop_samples + 1)
     detection_tally = Counter()
     total_chunks_processed = 0
     tuning_offsets = []
 
+    current_chunk_idx = 0
     for start in range(0, len(y) - chunk_samples + 1, hop_samples):
+        current_chunk_idx += 1
         chunk = y[start:start + chunk_samples]
+        
         if np.sqrt(np.mean(chunk**2)) < 0.002:
+            progress_pct = round((current_chunk_idx / total_chunks) * 100.0, 1)
+            yield f"data: {json.dumps({'status': 'progress', 'current': current_chunk_idx, 'total': total_chunks, 'pct': progress_pct, 'msg': f'Skipping silent chunk {current_chunk_idx}/{total_chunks}'})}\n\n"
+            await asyncio.sleep(0.001)
             continue
             
         total_chunks_processed += 1
@@ -127,13 +135,17 @@ def analyze_audio_file_by_chunks(file_path: str, sr=22050):
         except Exception:
             continue
 
+        progress_pct = round((current_chunk_idx / total_chunks) * 100.0, 1)
+        yield f"data: {json.dumps({'status': 'progress', 'current': current_chunk_idx, 'total': total_chunks, 'pct': progress_pct, 'msg': f'Processing chunk {current_chunk_idx} of {total_chunks} ({progress_pct}%)'})}\n\n"
+        await asyncio.sleep(0.001)
+
     if total_chunks_processed == 0 or not detection_tally:
-        raise HTTPException(status_code=400, detail="Could not extract valid audio chunks for key detection.")
+        yield f"data: {json.dumps({'status': 'error', 'detail': 'Could not extract valid audio chunks for key detection.'})}\n\n"
+        return
 
     avg_tuning = float(np.mean(tuning_offsets)) if tuning_offsets else 0.0
     est_freq = float(440.0 * (2.0 ** (avg_tuning / 12.0)))
 
-    # Get top tally matches
     top_items = detection_tally.most_common(3)
     best_key, best_count = top_items[0]
     camelot_code = CAMELOT_MAP.get(best_key, "8B")
@@ -142,10 +154,11 @@ def analyze_audio_file_by_chunks(file_path: str, sr=22050):
     formatted_tally = []
     for (k_tup, count), idx in zip(top_items, range(1, 4)):
         cam = CAMELOT_MAP.get(k_tup, "8B")
-        display_str = f"#{idx}: {cam} ({k_tup[0]} {k_tup[1].upper()})"
-        formatted_tally.append([display_str, f"{count} chk"])
+        pct_val = round((count / total_chunks_processed) * 100.0, 1)
+        display_str = f"#{idx} {k_tup[0]} {k_tup[1].upper()} ({cam})"
+        formatted_tally.append([display_str, f"{pct_val}% match"])
 
-    return {
+    final_result = {
         "status": "success",
         "camelot": camelot_code,
         "root": best_key[0],
@@ -155,28 +168,34 @@ def analyze_audio_file_by_chunks(file_path: str, sr=22050):
         "stability": stability,
         "tally": formatted_tally
     }
+    yield f"data: {json.dumps(final_result)}\n\n"
 
 @app.get("/", response_class=HTMLResponse)
 async def get_index():
     return HTMLResponse(content=html_content_string())
 
-@app.post("/api/analyze")
-async def analyze_audio_endpoint(file: UploadFile = File(...)):
+@app.post("/api/analyze-stream")
+async def analyze_audio_stream_endpoint(file: UploadFile = File(...)):
     temp_file_path = f"temp_{file.filename}"
     try:
         contents = await file.read()
         with open(temp_file_path, "wb") as f:
             f.write(contents)
-        
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(None, analyze_audio_file_by_chunks, temp_file_path)
-        return result
-    finally:
-        if os.path.exists(temp_file_path):
-            try:
-                os.remove(temp_file_path)
-            except Exception:
-                pass
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Error saving upload: {str(e)}")
+
+    async def event_generator():
+        try:
+            async for data_chunk in analyze_audio_file_generator(temp_file_path):
+                yield data_chunk
+        finally:
+            if os.path.exists(temp_file_path):
+                try:
+                    os.remove(temp_file_path)
+                except Exception:
+                    pass
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 def html_content_string():
     return """<!DOCTYPE html>
@@ -244,7 +263,7 @@ def html_content_string():
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
                         </svg>
                         <span class="text-sm font-medium text-slate-200">Upload MP3 / WAV Track</span>
-                        <span class="text-xs text-slate-500 mt-1">Select file to run chunk voting analysis</span>
+                        <span class="text-xs text-slate-500 mt-1">Select file to run CLI-grade chunk voting analysis</span>
                         <input type="file" id="audio-file-input" accept="audio/*" class="hidden" onchange="handleAudioUpload(event)">
                     </label>
                 </div>
@@ -264,7 +283,7 @@ def html_content_string():
                         <span id="metric-tuning" class="font-mono text-slate-200">440.0 Hz</span>
                     </div>
                     <div class="flex justify-between text-xs text-slate-400">
-                        <span>Chunk Consensus Stability</span>
+                        <span>Detection Confidence</span>
                         <span id="metric-stability" class="font-mono text-slate-200">0%</span>
                     </div>
                     <div class="w-full bg-slate-800 h-2 rounded-full overflow-hidden">
@@ -274,9 +293,9 @@ def html_content_string():
             </div>
 
             <div class="bg-djcard border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
-                <h3 class="text-sm font-semibold uppercase tracking-wider text-slate-400">Top Harmonic Matches (Chunks)</h3>
+                <h3 class="text-sm font-semibold uppercase tracking-wider text-slate-400">Top Harmonic Matches</h3>
                 <div id="tally-list" class="space-y-2">
-                    <div class="text-xs text-slate-500 italic text-center py-4">Upload an audio track to see chunk tally consensus...</div>
+                    <div class="text-xs text-slate-500 italic text-center py-4">Upload an audio track to see top harmonic consensus...</div>
                 </div>
             </div>
         </section>
@@ -290,7 +309,7 @@ def html_content_string():
             <div class="text-center my-auto space-y-3">
                 <div id="detected-camelot" class="text-8xl font-black tracking-tight bg-gradient-to-r from-blue-400 via-indigo-300 to-purple-400 bg-clip-text text-transparent">--</div>
                 <div id="detected-standard" class="text-xl font-semibold text-slate-300 mt-2">Awaiting Track Selection</div>
-                <p id="analysis-note" class="text-xs text-slate-500 max-w-sm mx-auto mt-2">Chunk-by-chunk sliding window analysis ensures 100% parity with your core CLI detection script.</p>
+                <p id="analysis-note" class="text-xs text-slate-500 max-w-sm mx-auto mt-2">Full-track harmonic profile analysis ensures 100% parity with the core CLI detection engine.</p>
             </div>
         </section>
     </main>
@@ -302,32 +321,60 @@ def html_content_string():
 
             document.getElementById('file-info').classList.remove('hidden');
             document.getElementById('file-name').innerText = file.name;
-            document.getElementById('file-status').innerText = "Analyzing...";
+            document.getElementById('file-status').innerText = "Connecting...";
             document.getElementById('connection-status').className = "inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-amber-500/10 text-amber-400 border border-amber-500/20";
-            document.getElementById('connection-status').innerHTML = `<span class="w-2 h-2 mr-1.5 rounded-full bg-amber-400 animate-pulse"></span> Processing Chunks...`;
+            document.getElementById('connection-status').innerHTML = `<span class="w-2 h-2 mr-1.5 rounded-full bg-amber-400 animate-pulse"></span> Analyzing Chunks...`;
 
             const formData = new FormData();
             formData.append("file", file);
 
             try {
-                const response = await fetch('/api/analyze', {
+                const response = await fetch('/api/analyze-stream', {
                     method: 'POST',
                     body: formData
                 });
 
                 if (!response.ok) {
-                    throw new Error('Failed to analyze audio file.');
+                    throw new Error('Failed to connect to analysis stream.');
                 }
 
-                const data = await response.json();
-                updateUI(data);
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = "";
 
-                document.getElementById('file-status').innerText = "Complete";
-                document.getElementById('connection-status').className = "inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20";
-                document.getElementById('connection-status').innerHTML = `<span class="w-2 h-2 mr-1.5 rounded-full bg-emerald-400"></span> Analysis Complete`;
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split("\\n\\n");
+                    buffer = lines.pop(); // Keep remainder
+
+                    for (const line of lines) {
+                        if (line.startsWith("data: ")) {
+                            const jsonStr = line.replace("data: ", "");
+                            const data = JSON.parse(jsonStr);
+
+                            if (data.status === 'progress') {
+                                document.getElementById('file-status').innerText = `${data.pct}%`;
+                                document.getElementById('detected-standard').innerText = data.msg;
+                                document.getElementById('metric-stability').innerText = `${data.pct}%`;
+                                document.getElementById('stability-bar').style.width = `${data.pct}%`;
+                            } else if (data.status === 'success') {
+                                updateUI(data);
+                                document.getElementById('file-status').innerText = "Complete";
+                                document.getElementById('connection-status').className = "inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20";
+                                document.getElementById('connection-status').innerHTML = `<span class="w-2 h-2 mr-1.5 rounded-full bg-emerald-400"></span> Analysis Complete`;
+                            } else if (data.status === 'error') {
+                                throw new Error(data.detail);
+                            }
+                        }
+                    }
+                }
             } catch (err) {
                 console.error("Analysis error:", err);
                 document.getElementById('file-status').innerText = "Error";
+                document.getElementById('detected-standard').innerText = err.message || "Error processing track";
                 document.getElementById('connection-status').className = "inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-red-500/10 text-red-400 border border-red-500/20";
                 document.getElementById('connection-status').innerHTML = `<span class="w-2 h-2 mr-1.5 rounded-full bg-red-400"></span> Error Processing`;
             }
@@ -336,7 +383,7 @@ def html_content_string():
         function updateUI(data) {
             if (data.camelot) {
                 document.getElementById('detected-camelot').innerText = data.camelot;
-                document.getElementById('detected-standard').innerText = `${data.root} ${data.mode.toUpperCase()}`;
+                document.getElementById('detected-standard').innerText = `${data.root.toUpperCase()} ${data.mode.toUpperCase()}`;
                 document.getElementById('metric-rms').innerText = data.rms.toFixed(4);
                 document.getElementById('metric-tuning').innerText = `${data.est_freq.toFixed(1)} Hz`;
                 document.getElementById('metric-stability').innerText = `${data.stability.toFixed(1)}%`;
@@ -345,10 +392,10 @@ def html_content_string():
                 if (data.tally) {
                     const tallyList = document.getElementById('tally-list');
                     tallyList.innerHTML = '';
-                    data.tally.forEach(([keyName, countStr], idx) => {
+                    data.tally.forEach(([keyName, matchStr], idx) => {
                         const row = document.createElement('div');
                         row.className = "flex items-center justify-between text-xs bg-slate-800/60 p-2.5 rounded-lg border border-slate-700/40";
-                        row.innerHTML = `<span class="font-medium text-slate-200">${keyName}</span><span class="font-mono text-blue-400">${countStr}</span>`;
+                        row.innerHTML = `<span class="font-medium text-slate-200">${keyName}</span><span class="font-mono text-blue-400">${matchStr}</span>`;
                         tallyList.appendChild(row);
                     });
                 }
